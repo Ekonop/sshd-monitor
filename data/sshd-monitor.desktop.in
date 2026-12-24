@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SSH Monitor
+Comment=Who is logged into this machine over SSH, in the system tray
+Exec=@CMAKE_INSTALL_FULL_BINDIR@/sshd-monitor
+Icon=network-server
+Terminal=false
+Categories=System;Monitor;Network;
+Keywords=ssh;sshd;sessions;monitor;tray;
+StartupNotify=false
+X-KDE-StartupNotify=false

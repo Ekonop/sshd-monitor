@@ -1,0 +1,91 @@
+# SSH Monitor
+
+A system-tray application that shows **who is logged into your Linux machine
+over SSH right now** — including AI agents and other automation — plus a
+recent history of who has been in.
+
+The tray icon is a terminal prompt (`>_`) that turns green with a count badge
+while sessions are active, amber when sshd is not listening, and shows an
+amber dot after failed login attempts. Hover for the live list; the menu
+shows active sessions and recent history, and clicking opens the SSH Sessions
+section in [Dynamic Island Pro](https://github.com/Ekonop/dynamic-island-pro)
+(if installed).
+
+## Why
+
+If you give agents, scripts, or other machines SSH access to your laptop, you
+should be able to *see* them come and go. SSH Monitor watches sshd and tells
+you, in the tray, the moment someone logs in — and who it was.
+
+## Features
+
+- **Live tray icon** with active-session count badge and status colours.
+- **Identity resolution**: the key fingerprint from the sshd journal is
+  matched against `~/.ssh/authorized_keys` comments and Tailscale peer
+  hostnames, so a session reads as a name ("Tan (Muse) · muse") instead of a
+  bare IP address. Name your agents in `~/.config/sshd-monitor/agents.json`:
+
+  ```json
+  { "keys":         { "hatch": "Tan (Muse)" },
+    "fingerprints": { "SHA256:...": "Codex" },
+    "ips":          { "100.64.0.2": "muse" } }
+  ```
+
+- **Login notifications**, coalesced to once per identity per 15 minutes so
+  an agent's burst of short sessions does not spam you. Failed logins notify
+  too, throttled the same way.
+- **Recent history** (7 days), grouped per identity — 49 short agent
+  sessions read as one line, not 49.
+- **No root, no daemon**: reads `journalctl -u sshd`, `ss`, and
+  `tailscale status` unprivileged.
+- **Scriptable**: `sshd-monitor --status` prints live sessions as JSON and
+  works headless (e.g. over SSH itself). The same data is on D-Bus as
+  `status()` on `io.github.alnyz.SshdMonitor`.
+
+## How it works
+
+| Source | What it provides |
+|---|---|
+| `journalctl -u sshd -o json` (history + follow) | Accepted / failed / disconnected events, key fingerprints |
+| `ss -tn '( sport = :22 )'` (polled) | Which sessions are still established; whether sshd is listening |
+| `tailscale status --json` | Hostnames for Tailscale peers |
+| `~/.ssh/authorized_keys` | Key comments by fingerprint |
+
+Note: sshd does not log disconnects at the default log level, so historical
+session durations are often unknown; live sessions are timed by socket
+polling.
+
+## Build and install
+
+Requires Qt 6.8+ (Gui, Widgets, DBus, Qml) and CMake. On Arch/CachyOS:
+
+```sh
+sudo pacman -S --needed cmake qt6-base qt6-declarative
+cmake -S . -B build
+cmake --build build
+cmake --install build   # installs to ~/.local by default
+```
+
+Run it, and start it at login:
+
+```sh
+systemctl --user enable --now sshd-monitor
+```
+
+Run the tests with:
+
+```sh
+cd build && ctest
+```
+
+## Dynamic Island Pro integration
+
+SSH Monitor is independent, but it integrates with
+[Dynamic Island Pro](https://github.com/Ekonop/dynamic-island-pro): clicking
+the tray icon opens its dedicated **SSH Sessions** section (active now,
+recent history, session log), and `sshd-monitor --open` does the same from
+the command line. Without Dynamic Island Pro, the tray app works on its own.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
