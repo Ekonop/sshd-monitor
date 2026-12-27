@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QDateTime>
+#include <QFileSystemWatcher>
+#include <QPointer>
 #include <QHash>
 #include <QIcon>
 #include <QList>
@@ -14,6 +16,8 @@
 #include <qqmlintegration.h>
 
 class QAction;
+class QDialog;
+class QListWidget;
 class QMenu;
 class QSystemTrayIcon;
 
@@ -27,9 +31,17 @@ class QSystemTrayIcon;
 //     and an optional name map at
 //     ~/.config/sshd-monitor/agents.json (falling back to
 //     ~/.config/dynamic-island-pro/sshd-agents.json):
-//       { "fingerprints": {"SHA256:...": "Tan (Muse)"},
+//       { "names":     {"fingerprint:SHA256:...": "Tan (Muse)",
+//                       "key:hatch": "Tan (Muse)", "ip:100.64.0.2": "muse"},
+//         "whitelist": ["key:hatch"],
+//         "blacklist": ["ip:203.0.113.9"],
+//         "fingerprints": {"SHA256:...": "Tan (Muse)"},   // legacy, still read
 //         "keys":         {"hatch": "Tan (Muse)"},
 //         "ips":          {"100.64.0.2": "muse"} }
+//     Whitelisted identities are trusted: no login notifications.
+//     Blacklisted identities always alert (no cooldown) and turn the tray
+//     red while active. This is a monitor, so blacklisting flags and alerts;
+//     it does not block sshd itself.
 //   * `ss -tn '( sport = :22 )'` to confirm which sessions are still
 //     established and whether sshd is listening at all.
 //   * `tailscale status --json` to name Tailscale peers by hostname.
@@ -50,6 +62,7 @@ class SshdWatcher : public QObject
     Q_PROPERTY(QVariantList activeSessions READ activeSessions NOTIFY changed)
     Q_PROPERTY(QVariantList recentSessions READ recentSessions NOTIFY changed)
     Q_PROPERTY(QVariantList recentAgents READ recentAgents NOTIFY changed)
+    Q_PROPERTY(QVariantList identities READ identities NOTIFY changed)
 
 public:
     enum class Mode {
@@ -73,11 +86,21 @@ public:
     QVariantList activeSessions() const { return m_activeSessions; }
     QVariantList recentSessions() const { return m_recentSessions; }
     QVariantList recentAgents() const { return m_recentAgents; }
+    QVariantList identities() const { return m_identities; }
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE QString statusJson() const;
     Q_INVOKABLE void copyStatus();
     Q_INVOKABLE void openSshSessions();
+    // Identity management. Keys are "fingerprint:SHA256:...", "key:<comment>"
+    // or "ip:<address>"; a bare fingerprint/IP/comment is canonicalised.
+    // An empty name clears the custom name. Status is "whitelist",
+    // "blacklist" or "none". Both persist to agents.json immediately.
+    Q_INVOKABLE bool renameIdentity(const QString &identityKey, const QString &name);
+    Q_INVOKABLE bool setListStatus(const QString &identityKey, const QString &status);
+    Q_INVOKABLE QString listStatusFor(const QString &identityKey) const;
+    Q_INVOKABLE QString identitiesJson() const;
+    Q_INVOKABLE void showManageIdentities();
 
     // Parsers, static so the unit tests can pin the journal/ss formats.
     // Each returns an empty map when the line is not that kind of event.
@@ -88,6 +111,9 @@ public:
     static QString fingerprintForKeyBlob(const QString &base64Blob);
     static QString durationText(qint64 seconds);
     static QString relativeText(const QDateTime &when, const QDateTime &now);
+    static QString canonicalIdentityKey(const QString &raw);
+    static QString identityKeyForParts(const QString &fingerprint,
+                                       const QString &keyComment, const QString &ip);
 
 Q_SIGNALS:
     void changed();
@@ -112,6 +138,15 @@ private:
     };
 
     void loadIdentityMaps();
+    bool saveIdentityConfig();
+    void watchIdentityConfig();
+    QString primaryConfigPath() const;
+    QString identityKeyFor(const Session &session) const;
+    QStringList identityKeysFor(const Session &session) const;
+    QString listStatusFor(const Session &session) const;
+    void promptRename(const QString &identityKey, const QString &currentLabel);
+    void promptAddToList(const QString &status);
+    void rebuildManageList();
     void startJournalHistory();
     void startJournalFollow();
     void onJournalOutput(QProcess *process, bool live);
@@ -143,6 +178,7 @@ private:
     QVariantList m_activeSessions;
     QVariantList m_recentSessions;
     QVariantList m_recentAgents;
+    QVariantList m_identities;
     bool m_sshdRunning = false;
     bool m_trayAvailable = false;
     bool m_historyLoaded = false;
@@ -150,6 +186,13 @@ private:
     QHash<QString, QString> m_nameByFingerprint;
     QHash<QString, QString> m_nameByKeyComment;
     QHash<QString, QString> m_nameByIp;
+    QHash<QString, QString> m_customNames;  // canonical identity key -> name
+    QSet<QString> m_whitelist;
+    QSet<QString> m_blacklist;
+    QString m_configPath;
+    bool m_configBackedUp = false;
+    QFileSystemWatcher m_configWatcher;
+    QTimer m_configReloadTimer;
     QHash<QString, QString> m_commentByFingerprint;
     QHash<QString, QString> m_tailscaleNameByIp;
     QHash<QString, QDateTime> m_lastNotifyByIdentity;
@@ -172,7 +215,10 @@ private:
     QAction *m_trayHeader = nullptr;
     QAction *m_trayActiveHeader = nullptr;
     QAction *m_trayNoActive = nullptr;
-    QList<QAction *> m_trayActiveActions;
+    QList<QMenu *> m_trayActiveMenus;
     QAction *m_trayRecentHeader = nullptr;
-    QList<QAction *> m_trayRecentActions;
+    QList<QMenu *> m_trayRecentMenus;
+    QString m_trayMenuSignature;
+    QPointer<QDialog> m_manageDialog;
+    QPointer<QListWidget> m_manageList;
 };

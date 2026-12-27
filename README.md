@@ -31,16 +31,36 @@ you, in the tray, the moment someone logs in — and who it was.
     "ips":          { "100.64.0.2": "muse" } }
   ```
 
+- **Rename, whitelist, blacklist**: every identity in the tray menu has a
+  submenu (Rename…, Whitelist, Blacklist, copy IP), and *Manage identities…*
+  opens a dialog listing everyone seen plus configured entries, with manual
+  add by IP, fingerprint, or key comment. Whitelisted identities are trusted
+  and log in quietly; blacklisted identities always alert (no cooldown) and
+  turn the tray red while active. Blacklisting flags and alerts only — this
+  is an unprivileged monitor, so it does not block sshd itself. Changes
+  persist to `~/.config/sshd-monitor/agents.json` and are picked up live by
+  Dynamic Island Pro's SSH Sessions section too:
+
+  ```json
+  { "names":     { "key:hatch": "Tan (Muse)" },
+    "whitelist": ["key:hatch"],
+    "blacklist": ["ip:203.0.113.9"] }
+  ```
+
+  Identity keys are `fingerprint:SHA256:...`, `key:<comment>`, or
+  `ip:<address>`; the older `fingerprints`/`keys`/`ips` name maps still work.
 - **Login notifications**, coalesced to once per identity per 15 minutes so
   an agent's burst of short sessions does not spam you. Failed logins notify
-  too, throttled the same way.
+  too, throttled the same way (blacklisted sources bypass the cooldown).
 - **Recent history** (7 days), grouped per identity — 49 short agent
   sessions read as one line, not 49.
 - **No root, no daemon**: reads `journalctl -u sshd`, `ss`, and
   `tailscale status` unprivileged.
 - **Scriptable**: `sshd-monitor --status` prints live sessions as JSON and
-  works headless (e.g. over SSH itself). The same data is on D-Bus as
-  `status()` on `io.github.alnyz.SshdMonitor`.
+  works headless (e.g. over SSH itself). Identity management is scriptable
+  too: `--identities`, `--rename KEY NAME...`, `--whitelist KEY`,
+  `--blacklist KEY`, `--unlist KEY`. The same operations are on D-Bus
+  (`io.github.alnyz.SshdMonitor`).
 
 ## How it works
 

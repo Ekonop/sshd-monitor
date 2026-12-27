@@ -92,6 +92,33 @@ private Q_SLOTS:
         QVERIFY(SshdWatcher::fingerprintForKeyBlob(QString()).isEmpty());
     }
 
+    void identityKeys()
+    {
+        QCOMPARE(SshdWatcher::canonicalIdentityKey(QStringLiteral("100.64.0.2")),
+                 QStringLiteral("ip:100.64.0.2"));
+        QCOMPARE(SshdWatcher::canonicalIdentityKey(QStringLiteral("SHA256:abc")),
+                 QStringLiteral("fingerprint:SHA256:abc"));
+        QCOMPARE(SshdWatcher::canonicalIdentityKey(QStringLiteral("hatch")),
+                 QStringLiteral("key:hatch"));
+        QCOMPARE(SshdWatcher::canonicalIdentityKey(QStringLiteral(" key:hatch ")),
+                 QStringLiteral("key:hatch"));
+        QCOMPARE(SshdWatcher::canonicalIdentityKey(QStringLiteral("fingerprint:SHA256:abc")),
+                 QStringLiteral("fingerprint:SHA256:abc"));
+        QVERIFY(SshdWatcher::canonicalIdentityKey(QString()).isEmpty());
+        QVERIFY(SshdWatcher::canonicalIdentityKey(QStringLiteral("ip:")).isEmpty());
+
+        QCOMPARE(SshdWatcher::identityKeyForParts(QStringLiteral("SHA256:abc"),
+                                                  QStringLiteral("hatch"),
+                                                  QStringLiteral("100.64.0.2")),
+                 QStringLiteral("fingerprint:SHA256:abc"));
+        QCOMPARE(SshdWatcher::identityKeyForParts(QString(), QStringLiteral("hatch"),
+                                                  QStringLiteral("100.64.0.2")),
+                 QStringLiteral("key:hatch"));
+        QCOMPARE(SshdWatcher::identityKeyForParts(QString(), QString(),
+                                                  QStringLiteral("100.64.0.2")),
+                 QStringLiteral("ip:100.64.0.2"));
+    }
+
     void durations()
     {
         QCOMPARE(SshdWatcher::durationText(-1), QStringLiteral("—"));

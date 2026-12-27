@@ -31,6 +31,15 @@ public:
 
 public Q_SLOTS:
     QString status() { return m_watcher->statusJson(); }
+    QString identities() { return m_watcher->identitiesJson(); }
+    bool renameIdentity(const QString &key, const QString &name)
+    {
+        return m_watcher->renameIdentity(key, name);
+    }
+    bool setListStatus(const QString &key, const QString &status)
+    {
+        return m_watcher->setListStatus(key, status);
+    }
     void openSshSessions() { m_watcher->openSshSessions(); }
     void refresh() { m_watcher->refresh(); }
 
@@ -47,16 +56,32 @@ int main(int argc, char *argv[])
     if (args.contains(QStringLiteral("--help")) || args.contains(QStringLiteral("-h"))) {
         QTextStream(stdout)
             << "sshd-monitor — SSH session monitor for the system tray\n\n"
-            << "Usage: sshd-monitor [--status] [--open]\n\n"
+            << "Usage: sshd-monitor [--status] [--open] [--identities]\n"
+            << "                    [--rename KEY NAME...] [--whitelist KEY]\n"
+            << "                    [--blacklist KEY] [--unlist KEY]\n\n"
             << "  (no flags)  Run the tray app (or open the SSH section if already running)\n"
             << "  --status    Print live SSH sessions as JSON (needs the tray app running;\n"
             << "              works headless, e.g. over SSH)\n"
-            << "  --open      Open the SSH Sessions section in Dynamic Island Pro\n";
+            << "  --open      Open the SSH Sessions section in Dynamic Island Pro\n"
+            << "  --identities  List known identities with whitelist/blacklist status (JSON)\n"
+            << "  --rename KEY NAME...  Rename an identity (empty NAME clears it)\n"
+            << "  --whitelist KEY   Trust an identity: logins stay quiet\n"
+            << "  --blacklist KEY   Flag an identity: always alert, red tray while active\n"
+            << "  --unlist KEY      Remove an identity from both lists\n\n"
+            << "KEY is fingerprint:SHA256:..., key:<comment> or ip:<address>\n"
+            << "(a bare fingerprint, IP or key comment also works).\n";
         return 0;
     }
 
     // Headless remote control of the already-running tray app.
-    if (args.contains(QStringLiteral("--status")) || args.contains(QStringLiteral("--open"))) {
+    const QStringList remoteFlags = {QStringLiteral("--status"), QStringLiteral("--open"),
+                                     QStringLiteral("--identities"), QStringLiteral("--rename"),
+                                     QStringLiteral("--whitelist"), QStringLiteral("--blacklist"),
+                                     QStringLiteral("--unlist")};
+    bool remote = false;
+    for (const QString &flag : remoteFlags)
+        remote = remote || args.contains(flag);
+    if (remote) {
         QCoreApplication coreApp(argc, argv);
         auto bus = QDBusConnection::sessionBus();
         const bool running = bus.isConnected() && bus.interface()
@@ -67,13 +92,57 @@ int main(int argc, char *argv[])
             return 1;
         }
         QDBusInterface remote(kService, kPath, kInterface, bus);
-        if (args.contains(QStringLiteral("--status"))) {
-            const QDBusReply<QString> reply = remote.call(QStringLiteral("status"));
+        const auto printJson = [&remote](const QString &method) {
+            const QDBusReply<QString> reply = remote.call(method);
             if (reply.isValid())
                 QTextStream(stdout) << reply.value() << '\n';
             else
-                QTextStream(stderr) << "status failed: " << reply.error().message() << '\n';
+                QTextStream(stderr) << method << " failed: " << reply.error().message() << '\n';
             return reply.isValid() ? 0 : 1;
+        };
+        if (args.contains(QStringLiteral("--status")))
+            return printJson(QStringLiteral("status"));
+        if (args.contains(QStringLiteral("--identities")))
+            return printJson(QStringLiteral("identities"));
+        const auto argAfter = [&args](const QString &flag) {
+            const int index = args.indexOf(flag);
+            return index >= 0 && index + 1 < args.size() ? args.at(index + 1) : QString();
+        };
+        const auto applyBool = [](const QDBusReply<bool> &reply, const QString &what) {
+            if (reply.isValid() && reply.value()) {
+                QTextStream(stdout) << what << '\n';
+                return 0;
+            }
+            QTextStream(stderr) << "failed: "
+                                << (reply.isValid() ? QStringLiteral("rejected")
+                                                    : reply.error().message())
+                                << '\n';
+            return 1;
+        };
+        if (args.contains(QStringLiteral("--rename"))) {
+            const int index = args.indexOf(QStringLiteral("--rename"));
+            const QString key = argAfter(QStringLiteral("--rename"));
+            if (key.isEmpty()) {
+                QTextStream(stderr) << "usage: sshd-monitor --rename KEY NAME...\n";
+                return 2;
+            }
+            const QString name = args.mid(index + 2).join(QLatin1Char(' '));
+            return applyBool(remote.call(QStringLiteral("renameIdentity"), key, name),
+                             QStringLiteral("renamed %1 -> %2").arg(key, name));
+        }
+        for (const auto &[flag, status] :
+             {std::pair{QStringLiteral("--whitelist"), QStringLiteral("whitelist")},
+              std::pair{QStringLiteral("--blacklist"), QStringLiteral("blacklist")},
+              std::pair{QStringLiteral("--unlist"), QStringLiteral("none")}}) {
+            if (!args.contains(flag))
+                continue;
+            const QString key = argAfter(flag);
+            if (key.isEmpty()) {
+                QTextStream(stderr) << "usage: sshd-monitor " << flag << " KEY\n";
+                return 2;
+            }
+            return applyBool(remote.call(QStringLiteral("setListStatus"), key, status),
+                             QStringLiteral("%1 -> %2").arg(key, status));
         }
         remote.call(QStringLiteral("openSshSessions"));
         return 0;

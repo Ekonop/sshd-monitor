@@ -2,6 +2,16 @@
 
 #include <QAction>
 #include <QClipboard>
+#include <QDialog>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QHostAddress>
+#include <QInputDialog>
+#include <QLabel>
+#include <QListWidget>
+#include <QPushButton>
+#include <QSaveFile>
+#include <QVBoxLayout>
 #include <QDBusConnection>
 #include <QDBusInterface>
 #include <QCoreApplication>
@@ -44,6 +54,18 @@ SshdWatcher::SshdWatcher(QObject *parent)
     s_instance = this;
 
     loadIdentityMaps();
+    m_configReloadTimer.setSingleShot(true);
+    m_configReloadTimer.setInterval(300);
+    connect(&m_configReloadTimer, &QTimer::timeout, this, [this]() {
+        loadIdentityMaps();
+        watchIdentityConfig();
+        publish();
+    });
+    connect(&m_configWatcher, &QFileSystemWatcher::fileChanged, this,
+            [this]() { m_configReloadTimer.start(); });
+    connect(&m_configWatcher, &QFileSystemWatcher::directoryChanged, this,
+            [this]() { m_configReloadTimer.start(); });
+    watchIdentityConfig();
 
     connect(&m_journalHistory, &QProcess::readyReadStandardOutput, this,
             [this]() { onJournalOutput(&m_journalHistory, false); });
@@ -167,6 +189,13 @@ QString SshdWatcher::summary() const
     const int failed = failed24h();
     if (failed > 0)
         line += QStringLiteral(" · %1 failed in 24h").arg(failed);
+    int blacklistedActive = 0;
+    for (const Session &session : m_sessions)
+        if (session.status == QStringLiteral("active")
+            && listStatusFor(session) == QStringLiteral("blacklist"))
+            ++blacklistedActive;
+    if (blacklistedActive > 0)
+        line += QStringLiteral(" · %1 blacklisted active").arg(blacklistedActive);
     return line;
 }
 
@@ -218,6 +247,8 @@ QString SshdWatcher::statusJson() const
                 QJsonArray::fromVariantList(m_recentAgents));
     root.insert(QStringLiteral("recentSessions"),
                 QJsonArray::fromVariantList(m_recentSessions));
+    root.insert(QStringLiteral("identities"),
+                QJsonArray::fromVariantList(m_identities));
     return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Indented));
 }
 
@@ -229,17 +260,57 @@ void SshdWatcher::copyStatus()
 
 // ---------------------------------------------------------------- identity
 
+QString SshdWatcher::primaryConfigPath() const
+{
+    return QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
+        + QStringLiteral("/sshd-monitor/agents.json");
+}
+
+QString SshdWatcher::canonicalIdentityKey(const QString &raw)
+{
+    const QString value = raw.trimmed();
+    if (value.isEmpty())
+        return QString();
+    if (value.startsWith(QStringLiteral("fingerprint:"))
+        || value.startsWith(QStringLiteral("key:"))
+        || value.startsWith(QStringLiteral("ip:"))) {
+        const QString rest = value.section(QLatin1Char(':'), 1).trimmed();
+        return rest.isEmpty() ? QString()
+                              : value.section(QLatin1Char(':'), 0, 0) + QLatin1Char(':') + rest;
+    }
+    if (value.startsWith(QStringLiteral("SHA256:")))
+        return QStringLiteral("fingerprint:") + value;
+    if (!QHostAddress(value).isNull())
+        return QStringLiteral("ip:") + value;
+    return QStringLiteral("key:") + value;
+}
+
+QString SshdWatcher::identityKeyForParts(const QString &fingerprint,
+                                         const QString &keyComment, const QString &ip)
+{
+    if (!fingerprint.isEmpty())
+        return QStringLiteral("fingerprint:") + fingerprint;
+    if (!keyComment.isEmpty())
+        return QStringLiteral("key:") + keyComment;
+    return QStringLiteral("ip:") + ip;
+}
+
 void SshdWatcher::loadIdentityMaps()
 {
     m_nameByFingerprint.clear();
     m_nameByKeyComment.clear();
     m_nameByIp.clear();
+    m_customNames.clear();
+    m_whitelist.clear();
+    m_blacklist.clear();
 
-    const QString configBase = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
-    QString configPath = configBase + QStringLiteral("/sshd-monitor/agents.json");
-    if (!QFile::exists(configPath))
-        configPath = configBase + QStringLiteral("/dynamic-island-pro/sshd-agents.json");
-    QFile config(configPath);
+    const QString primary = primaryConfigPath();
+    const QString legacy = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
+        + QStringLiteral("/dynamic-island-pro/sshd-agents.json");
+    m_configPath = QFile::exists(primary) ? primary
+                   : QFile::exists(legacy) ? legacy
+                                           : primary;
+    QFile config(m_configPath);
     if (config.open(QIODevice::ReadOnly)) {
         const QJsonObject root = QJsonDocument::fromJson(config.readAll()).object();
         const auto load = [](const QJsonObject &object, QHash<QString, QString> &into) {
@@ -250,6 +321,22 @@ void SshdWatcher::loadIdentityMaps()
         load(root.value(QStringLiteral("fingerprints")).toObject(), m_nameByFingerprint);
         load(root.value(QStringLiteral("keys")).toObject(), m_nameByKeyComment);
         load(root.value(QStringLiteral("ips")).toObject(), m_nameByIp);
+        const QJsonObject names = root.value(QStringLiteral("names")).toObject();
+        for (auto it = names.constBegin(); it != names.constEnd(); ++it) {
+            const QString key = canonicalIdentityKey(it.key());
+            if (!key.isEmpty() && !it.value().toString().trimmed().isEmpty())
+                m_customNames.insert(key, it.value().toString().trimmed());
+        }
+        const auto loadList = [](const QJsonArray &array, QSet<QString> &into) {
+            for (const QJsonValue &value : array) {
+                const QString key = canonicalIdentityKey(value.toString());
+                if (!key.isEmpty())
+                    into.insert(key);
+            }
+        };
+        loadList(root.value(QStringLiteral("whitelist")).toArray(), m_whitelist);
+        loadList(root.value(QStringLiteral("blacklist")).toArray(), m_blacklist);
+        m_whitelist.subtract(m_blacklist);  // blacklist wins on conflict
     }
 
     m_commentByFingerprint.clear();
@@ -278,6 +365,133 @@ void SshdWatcher::loadIdentityMaps()
     }
 }
 
+bool SshdWatcher::saveIdentityConfig()
+{
+    const QString path = primaryConfigPath();
+    QDir dir = QFileInfo(path).dir();
+    if (!dir.exists() && !dir.mkpath(QStringLiteral(".")))
+        return false;
+    // One timestamped backup per run before the first rewrite of a config
+    // the user may have hand-edited.
+    if (!m_configBackedUp && QFile::exists(path)) {
+        const QString backup = path + QStringLiteral(".bak-")
+            + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+        QFile::copy(path, backup);
+        m_configBackedUp = true;
+    }
+    const auto toObject = [](const QHash<QString, QString> &hash) {
+        QJsonObject object;
+        QStringList keys = hash.keys();
+        keys.sort();
+        for (const QString &key : keys)
+            object.insert(key, hash.value(key));
+        return object;
+    };
+    const auto toArray = [](const QSet<QString> &set) {
+        QStringList values(set.constBegin(), set.constEnd());
+        values.sort();
+        QJsonArray array;
+        for (const QString &value : values)
+            array.append(value);
+        return array;
+    };
+    QJsonObject root;
+    if (!m_customNames.isEmpty())
+        root.insert(QStringLiteral("names"), toObject(m_customNames));
+    if (!m_whitelist.isEmpty())
+        root.insert(QStringLiteral("whitelist"), toArray(m_whitelist));
+    if (!m_blacklist.isEmpty())
+        root.insert(QStringLiteral("blacklist"), toArray(m_blacklist));
+    if (!m_nameByFingerprint.isEmpty())
+        root.insert(QStringLiteral("fingerprints"), toObject(m_nameByFingerprint));
+    if (!m_nameByKeyComment.isEmpty())
+        root.insert(QStringLiteral("keys"), toObject(m_nameByKeyComment));
+    if (!m_nameByIp.isEmpty())
+        root.insert(QStringLiteral("ips"), toObject(m_nameByIp));
+
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly))
+        return false;
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    if (!file.commit())
+        return false;
+    m_configPath = path;
+    watchIdentityConfig();
+    return true;
+}
+
+void SshdWatcher::watchIdentityConfig()
+{
+    // Atomic saves replace the file, so watch the directory as well; the
+    // island's embedded watcher picks up tray-app renames through this.
+    const QStringList watched = m_configWatcher.files() + m_configWatcher.directories();
+    if (!watched.isEmpty())
+        m_configWatcher.removePaths(watched);
+    const QString primary = primaryConfigPath();
+    const QString dir = QFileInfo(primary).dir().path();
+    QDir().mkpath(dir);
+    m_configWatcher.addPath(dir);
+    if (QFile::exists(primary))
+        m_configWatcher.addPath(primary);
+    if (!m_configPath.isEmpty() && m_configPath != primary && QFile::exists(m_configPath))
+        m_configWatcher.addPath(m_configPath);
+}
+
+bool SshdWatcher::renameIdentity(const QString &identityKey, const QString &name)
+{
+    const QString key = canonicalIdentityKey(identityKey);
+    if (key.isEmpty())
+        return false;
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty())
+        m_customNames.remove(key);
+    else
+        m_customNames.insert(key, trimmed);
+    if (!saveIdentityConfig())
+        return false;
+    publish();
+    return true;
+}
+
+bool SshdWatcher::setListStatus(const QString &identityKey, const QString &status)
+{
+    const QString key = canonicalIdentityKey(identityKey);
+    if (key.isEmpty())
+        return false;
+    if (status == QStringLiteral("whitelist")) {
+        m_blacklist.remove(key);
+        m_whitelist.insert(key);
+    } else if (status == QStringLiteral("blacklist")) {
+        m_whitelist.remove(key);
+        m_blacklist.insert(key);
+    } else if (status == QStringLiteral("none")) {
+        m_whitelist.remove(key);
+        m_blacklist.remove(key);
+    } else {
+        return false;
+    }
+    if (!saveIdentityConfig())
+        return false;
+    publish();
+    return true;
+}
+
+QString SshdWatcher::listStatusFor(const QString &identityKey) const
+{
+    const QString key = canonicalIdentityKey(identityKey);
+    if (m_blacklist.contains(key))
+        return QStringLiteral("blacklist");
+    if (m_whitelist.contains(key))
+        return QStringLiteral("whitelist");
+    return QStringLiteral("none");
+}
+
+QString SshdWatcher::identitiesJson() const
+{
+    return QString::fromUtf8(QJsonDocument(QJsonArray::fromVariantList(m_identities))
+                                 .toJson(QJsonDocument::Indented));
+}
+
 QString SshdWatcher::fingerprintForKeyBlob(const QString &base64Blob)
 {
     const QByteArray blob = QByteArray::fromBase64(base64Blob.toLatin1());
@@ -302,9 +516,46 @@ QString SshdWatcher::sourceNameFor(const QString &ip) const
     return m_tailscaleNameByIp.value(ip);
 }
 
+QStringList SshdWatcher::identityKeysFor(const Session &session) const
+{
+    QStringList keys;
+    if (!session.fingerprint.isEmpty())
+        keys.append(QStringLiteral("fingerprint:") + session.fingerprint);
+    const QString comment = keyCommentFor(session);
+    if (!comment.isEmpty())
+        keys.append(QStringLiteral("key:") + comment);
+    if (!session.ip.isEmpty())
+        keys.append(QStringLiteral("ip:") + session.ip);
+    return keys;
+}
+
+QString SshdWatcher::identityKeyFor(const Session &session) const
+{
+    return identityKeyForParts(session.fingerprint, keyCommentFor(session), session.ip);
+}
+
+QString SshdWatcher::listStatusFor(const Session &session) const
+{
+    const QStringList keys = identityKeysFor(session);
+    for (const QString &key : keys)
+        if (m_blacklist.contains(key))
+            return QStringLiteral("blacklist");
+    for (const QString &key : keys)
+        if (m_whitelist.contains(key))
+            return QStringLiteral("whitelist");
+    return QStringLiteral("none");
+}
+
 QString SshdWatcher::labelFor(const Session &session) const
 {
-    QString label = m_nameByFingerprint.value(session.fingerprint);
+    QString label;
+    for (const QString &key : identityKeysFor(session)) {
+        label = m_customNames.value(key);
+        if (!label.isEmpty())
+            break;
+    }
+    if (label.isEmpty())
+        label = m_nameByFingerprint.value(session.fingerprint);
     if (label.isEmpty())
         label = m_nameByKeyComment.value(keyCommentFor(session));
     if (label.isEmpty())
@@ -622,6 +873,9 @@ QVariantMap SshdWatcher::sessionMap(const Session &session, const QDateTime &now
 
     QVariantMap map;
     map.insert(QStringLiteral("label"), label);
+    map.insert(QStringLiteral("identityKey"), identityKeyFor(session));
+    map.insert(QStringLiteral("identityKeys"), identityKeysFor(session));
+    map.insert(QStringLiteral("listStatus"), listStatusFor(session));
     map.insert(QStringLiteral("sourceName"), source);
     map.insert(QStringLiteral("user"), session.user);
     map.insert(QStringLiteral("ip"), session.ip);
@@ -677,7 +931,7 @@ void SshdWatcher::publish()
     QStringList order;
     for (const Session &session : sorted) {
         const QString label = labelFor(session);
-        const QString key = label + QLatin1Char('|') + session.ip + QLatin1Char('|') + session.user;
+        const QString key = identityKeyFor(session) + QLatin1Char('|') + session.user;
         if (!groups.contains(key)) {
             Group group;
             group.map = sessionMap(session, now);
@@ -699,6 +953,7 @@ void SshdWatcher::publish()
             group.lastSeen = session.started;
     }
     m_recentAgents.clear();
+    m_identities.clear();
     for (const QString &key : order) {
         Group &group = groups[key];
         group.map.insert(QStringLiteral("count"), group.count);
@@ -714,10 +969,48 @@ void SshdWatcher::publish()
                          group.active ? QStringLiteral("active")
                                       : (group.failed == group.count ? QStringLiteral("failed")
                                                                       : QStringLiteral("ended")));
-        m_recentAgents.append(group.map);
-        if (m_recentAgents.size() >= 12)
-            break;
+        m_identities.append(group.map);
+        if (m_recentAgents.size() < 12)
+            m_recentAgents.append(group.map);
     }
+    // Configured identities with no sessions in the window still belong in
+    // the manage list, or a whitelist/blacklist entry could never be undone.
+    QSet<QString> seenKeys;
+    for (const QVariant &value : m_identities) {
+        const QVariantMap identity = value.toMap();
+        seenKeys.insert(identity.value(QStringLiteral("identityKey")).toString());
+        for (const QVariant &key : identity.value(QStringLiteral("identityKeys")).toList())
+            seenKeys.insert(key.toString());
+    }
+    QSet<QString> configured = m_whitelist + m_blacklist;
+    for (auto it = m_customNames.constBegin(); it != m_customNames.constEnd(); ++it)
+        configured.insert(it.key());
+    QStringList configuredSorted(configured.constBegin(), configured.constEnd());
+    configuredSorted.sort();
+    for (const QString &key : configuredSorted) {
+        if (seenKeys.contains(key))
+            continue;
+        QVariantMap map;
+        map.insert(QStringLiteral("identityKey"), key);
+        const QString rest = key.section(QLatin1Char(':'), 1);
+        QString label = m_customNames.value(key);
+        if (label.isEmpty() && key.startsWith(QStringLiteral("key:")))
+            label = m_nameByKeyComment.value(rest);
+        if (label.isEmpty() && key.startsWith(QStringLiteral("ip:")))
+            label = sourceNameFor(rest);
+        if (label.isEmpty() && key.startsWith(QStringLiteral("fingerprint:")))
+            label = m_nameByFingerprint.value(rest, m_commentByFingerprint.value(rest));
+        map.insert(QStringLiteral("label"), label.isEmpty() ? rest : label);
+        map.insert(QStringLiteral("detail"), key);
+        map.insert(QStringLiteral("listStatus"), listStatusFor(key));
+        map.insert(QStringLiteral("count"), 0);
+        map.insert(QStringLiteral("failedCount"), 0);
+        map.insert(QStringLiteral("status"), QStringLiteral("configured"));
+        map.insert(QStringLiteral("lastRelative"), QStringLiteral("no recent sessions"));
+        m_identities.append(map);
+    }
+    if (m_manageDialog && m_manageDialog->isVisible())
+        rebuildManageList();
 
     updateTray();
     Q_EMIT changed();
@@ -727,35 +1020,48 @@ void SshdWatcher::publish()
 
 void SshdWatcher::notifyStarted(const Session &session)
 {
-    const QString identity = labelFor(session) + QLatin1Char('|') + session.ip;
+    const QString status = listStatusFor(session);
+    if (status == QStringLiteral("whitelist"))
+        return;  // trusted identity: logins are expected, stay quiet
+    const bool blacklisted = status == QStringLiteral("blacklist");
+    const QString identity = identityKeyFor(session);
     const QDateTime now = QDateTime::currentDateTime();
     const QDateTime last = m_lastNotifyByIdentity.value(identity);
-    if (last.isValid() && last.secsTo(now) < kNotifyCooldownSecs)
+    if (!blacklisted && last.isValid() && last.secsTo(now) < kNotifyCooldownSecs)
         return;
     m_lastNotifyByIdentity.insert(identity, now);
     if (m_tray && m_trayAvailable) {
         const QVariantMap map = sessionMap(session, now);
-        m_tray->showMessage(QStringLiteral("SSH session started"),
+        m_tray->showMessage(blacklisted ? QStringLiteral("Blacklisted SSH login")
+                                        : QStringLiteral("SSH session started"),
                             map.value(QStringLiteral("label")).toString()
                                 + QStringLiteral(" · ")
                                 + map.value(QStringLiteral("detail")).toString(),
-                            QSystemTrayIcon::Information, 6000);
+                            blacklisted ? QSystemTrayIcon::Critical
+                                        : QSystemTrayIcon::Information,
+                            blacklisted ? 10000 : 6000);
     }
 }
 
 void SshdWatcher::notifyFailed(const Session &session)
 {
+    // Failed attempts notify even from whitelisted sources: a trusted IP can
+    // be spoofed or brute-forced. Blacklisted sources bypass the cooldown.
+    const bool blacklisted = listStatusFor(session) == QStringLiteral("blacklist");
     const QString identity = QStringLiteral("failed|") + session.ip;
     const QDateTime now = QDateTime::currentDateTime();
     const QDateTime last = m_lastNotifyByIdentity.value(identity);
-    if (last.isValid() && last.secsTo(now) < kNotifyCooldownSecs)
+    if (!blacklisted && last.isValid() && last.secsTo(now) < kNotifyCooldownSecs)
         return;
     m_lastNotifyByIdentity.insert(identity, now);
     if (m_tray && m_trayAvailable) {
-        m_tray->showMessage(QStringLiteral("SSH login failed"),
+        m_tray->showMessage(blacklisted ? QStringLiteral("Blacklisted SSH login failed")
+                                        : QStringLiteral("SSH login failed"),
                             QStringLiteral("%1@%2 · %3")
                                 .arg(session.user, session.ip, session.method),
-                            QSystemTrayIcon::Warning, 6000);
+                            blacklisted ? QSystemTrayIcon::Critical
+                                        : QSystemTrayIcon::Warning,
+                            blacklisted ? 10000 : 6000);
     }
 }
 
@@ -770,9 +1076,15 @@ QIcon SshdWatcher::trayIcon() const
     painter.setRenderHint(QPainter::Antialiasing);
 
     const int active = activeCount();
-    const QColor accent = !m_sshdRunning ? QColor(QStringLiteral("#f59e0b"))
-                          : active > 0   ? QColor(QStringLiteral("#22c55e"))
-                                         : QColor(QStringLiteral("#38bdf8"));
+    bool blacklistedActive = false;
+    for (const Session &session : m_sessions)
+        if (session.status == QStringLiteral("active")
+            && listStatusFor(session) == QStringLiteral("blacklist"))
+            blacklistedActive = true;
+    const QColor accent = blacklistedActive ? QColor(QStringLiteral("#ef4444"))
+                          : !m_sshdRunning  ? QColor(QStringLiteral("#f59e0b"))
+                          : active > 0      ? QColor(QStringLiteral("#22c55e"))
+                                            : QColor(QStringLiteral("#38bdf8"));
 
     painter.setPen(Qt::NoPen);
     painter.setBrush(QColor(18, 20, 26, 235));
@@ -795,7 +1107,8 @@ QIcon SshdWatcher::trayIcon() const
         const qreal diameter = badge.size() > 1 ? 30 : 24;
         const QRectF circle(size - diameter - 1, 1, diameter, diameter);
         painter.setPen(QPen(QColor(18, 20, 26), 2));
-        painter.setBrush(QColor(QStringLiteral("#22c55e")));
+        painter.setBrush(blacklistedActive ? QColor(QStringLiteral("#ef4444"))
+                                           : QColor(QStringLiteral("#22c55e")));
         painter.drawEllipse(circle);
         QFont badgeFont = painter.font();
         badgeFont.setPixelSize(badge.size() > 1 ? 16 : 18);
@@ -838,13 +1151,9 @@ void SshdWatcher::setupTray()
     m_trayActiveHeader = m_trayMenu->addAction(QStringLiteral("Active now"));
     m_trayActiveHeader->setEnabled(false);
     for (int i = 0; i < kTrayRows; ++i) {
-        QAction *action = m_trayMenu->addAction(QString());
-        action->setVisible(false);
-        connect(action, &QAction::triggered, this, [this, action]() {
-            if (auto *clipboard = QGuiApplication::clipboard())
-                clipboard->setText(action->data().toString());
-        });
-        m_trayActiveActions.append(action);
+        QMenu *submenu = m_trayMenu->addMenu(QString());
+        submenu->menuAction()->setVisible(false);
+        m_trayActiveMenus.append(submenu);
     }
     m_trayNoActive = m_trayMenu->addAction(QStringLiteral("No active sessions"));
     m_trayNoActive->setEnabled(false);
@@ -852,14 +1161,15 @@ void SshdWatcher::setupTray()
     m_trayRecentHeader = m_trayMenu->addAction(QStringLiteral("Recent"));
     m_trayRecentHeader->setEnabled(false);
     for (int i = 0; i < kTrayRows; ++i) {
-        QAction *action = m_trayMenu->addAction(QString());
-        action->setEnabled(false);
-        action->setVisible(false);
-        m_trayRecentActions.append(action);
+        QMenu *submenu = m_trayMenu->addMenu(QString());
+        submenu->menuAction()->setVisible(false);
+        m_trayRecentMenus.append(submenu);
     }
     m_trayMenu->addSeparator();
     QAction *open = m_trayMenu->addAction(QStringLiteral("Open SSH Sessions"));
     connect(open, &QAction::triggered, this, &SshdWatcher::openSshSessions);
+    QAction *manage = m_trayMenu->addAction(QStringLiteral("Manage identities…"));
+    connect(manage, &QAction::triggered, this, &SshdWatcher::showManageIdentities);
     QAction *refreshAction = m_trayMenu->addAction(QStringLiteral("Refresh now"));
     connect(refreshAction, &QAction::triggered, this, &SshdWatcher::refresh);
     QAction *copy = m_trayMenu->addAction(QStringLiteral("Copy SSH status (JSON)"));
@@ -906,45 +1216,288 @@ void SshdWatcher::updateTray()
         return;
     m_trayHeader->setText(summary());
 
+    // Rebuilding submenus every publish (4s) would fight an open menu, so
+    // only rebuild when identities/labels/list status actually change.
+    QString signature;
+    for (const QVariant &value : m_activeSessions) {
+        const QVariantMap session = value.toMap();
+        signature += session.value(QStringLiteral("identityKey")).toString()
+            + session.value(QStringLiteral("label")).toString()
+            + session.value(QStringLiteral("listStatus")).toString() + QLatin1Char(';');
+    }
+    signature += QLatin1Char('|');
+    for (const QVariant &value : m_recentAgents) {
+        const QVariantMap agent = value.toMap();
+        signature += agent.value(QStringLiteral("identityKey")).toString()
+            + agent.value(QStringLiteral("label")).toString()
+            + agent.value(QStringLiteral("listStatus")).toString()
+            + QString::number(agent.value(QStringLiteral("count")).toInt())
+            + QString::number(agent.value(QStringLiteral("failedCount")).toInt())
+            + QLatin1Char(';');
+    }
+    if (signature == m_trayMenuSignature)
+        return;
+    m_trayMenuSignature = signature;
+
+    const auto badge = [](const QString &status) {
+        return status == QStringLiteral("whitelist") ? QStringLiteral(" ✓ trusted")
+               : status == QStringLiteral("blacklist") ? QStringLiteral(" ⛔ blacklisted")
+                                                       : QString();
+    };
+    const auto fillIdentityMenu = [this](QMenu *menu, const QVariantMap &identity,
+                                         bool active) {
+        menu->clear();
+        const QString key = identity.value(QStringLiteral("identityKey")).toString();
+        const QString label = identity.value(QStringLiteral("label")).toString();
+        const QString status = identity.value(QStringLiteral("listStatus")).toString();
+        QAction *detail = menu->addAction(
+            identity.value(QStringLiteral("detail")).toString()
+            + (active ? QStringLiteral(" · ")
+                            + identity.value(QStringLiteral("durationText")).toString()
+                      : QStringLiteral(" · ")
+                            + identity.value(QStringLiteral("lastRelative")).toString()));
+        detail->setEnabled(false);
+        menu->addSeparator();
+        QAction *rename = menu->addAction(QStringLiteral("Rename…"));
+        connect(rename, &QAction::triggered, this,
+                [this, key, label]() { promptRename(key, label); });
+        if (status != QStringLiteral("whitelist")) {
+            QAction *whitelist = menu->addAction(QStringLiteral("Whitelist (trusted, quiet)"));
+            connect(whitelist, &QAction::triggered, this,
+                    [this, key]() { setListStatus(key, QStringLiteral("whitelist")); });
+        }
+        if (status != QStringLiteral("blacklist")) {
+            QAction *blacklist = menu->addAction(QStringLiteral("Blacklist (always alert)"));
+            connect(blacklist, &QAction::triggered, this,
+                    [this, key]() { setListStatus(key, QStringLiteral("blacklist")); });
+        }
+        if (status != QStringLiteral("none")) {
+            QAction *unlist = menu->addAction(QStringLiteral("Remove from lists"));
+            connect(unlist, &QAction::triggered, this,
+                    [this, key]() { setListStatus(key, QStringLiteral("none")); });
+        }
+        const QString ip = identity.value(QStringLiteral("ip")).toString();
+        if (!ip.isEmpty()) {
+            menu->addSeparator();
+            QAction *copyIp = menu->addAction(QStringLiteral("Copy source IP"));
+            connect(copyIp, &QAction::triggered, this, [ip]() {
+                if (auto *clipboard = QGuiApplication::clipboard())
+                    clipboard->setText(ip);
+            });
+        }
+    };
+
     int row = 0;
     for (const QVariant &value : m_activeSessions) {
-        if (row >= m_trayActiveActions.size())
+        if (row >= m_trayActiveMenus.size())
             break;
         const QVariantMap session = value.toMap();
-        QAction *action = m_trayActiveActions.at(row++);
-        action->setText(QStringLiteral("● %1 — %2 · %3")
-                            .arg(session.value(QStringLiteral("label")).toString(),
-                                 session.value(QStringLiteral("detail")).toString(),
-                                 session.value(QStringLiteral("durationText")).toString()));
-        action->setData(session.value(QStringLiteral("ip")).toString());
-        action->setToolTip(QStringLiteral("Click to copy the source IP"));
-        action->setVisible(true);
+        QMenu *menu = m_trayActiveMenus.at(row++);
+        menu->setTitle(QStringLiteral("● %1%2")
+                           .arg(session.value(QStringLiteral("label")).toString(),
+                                badge(session.value(QStringLiteral("listStatus")).toString())));
+        fillIdentityMenu(menu, session, true);
+        menu->menuAction()->setVisible(true);
     }
-    for (; row < m_trayActiveActions.size(); ++row)
-        m_trayActiveActions.at(row)->setVisible(false);
+    for (; row < m_trayActiveMenus.size(); ++row)
+        m_trayActiveMenus.at(row)->menuAction()->setVisible(false);
     m_trayNoActive->setVisible(m_activeSessions.isEmpty());
 
     row = 0;
     for (const QVariant &value : m_recentAgents) {
-        if (row >= m_trayRecentActions.size())
+        if (row >= m_trayRecentMenus.size())
             break;
         const QVariantMap agent = value.toMap();
         const int count = agent.value(QStringLiteral("count")).toInt();
-        QString text = QStringLiteral("%1 — %2 · %3")
+        QString text = QStringLiteral("%1%2 — %3 · %4")
                            .arg(agent.value(QStringLiteral("label")).toString(),
+                                badge(agent.value(QStringLiteral("listStatus")).toString()),
                                 agent.value(QStringLiteral("lastRelative")).toString(),
                                 count == 1 ? QStringLiteral("1 session")
                                            : QStringLiteral("%1 sessions").arg(count));
         const int failed = agent.value(QStringLiteral("failedCount")).toInt();
         if (failed > 0)
             text += QStringLiteral(" · %1 failed").arg(failed);
-        QAction *action = m_trayRecentActions.at(row++);
-        action->setText(text);
-        action->setVisible(true);
+        QMenu *menu = m_trayRecentMenus.at(row++);
+        menu->setTitle(text);
+        fillIdentityMenu(menu, agent, false);
+        menu->menuAction()->setVisible(true);
     }
-    for (; row < m_trayRecentActions.size(); ++row)
-        m_trayRecentActions.at(row)->setVisible(false);
+    for (; row < m_trayRecentMenus.size(); ++row)
+        m_trayRecentMenus.at(row)->menuAction()->setVisible(false);
     m_trayRecentHeader->setVisible(!m_recentAgents.isEmpty());
+}
+
+// --------------------------------------------------------- identity manager
+
+void SshdWatcher::promptRename(const QString &identityKey, const QString &currentLabel)
+{
+    bool ok = false;
+    const QString name = QInputDialog::getText(
+        nullptr, QStringLiteral("Rename identity"),
+        QStringLiteral("Name for %1\n(empty clears the custom name)").arg(identityKey),
+        QLineEdit::Normal, currentLabel, &ok);
+    if (ok)
+        renameIdentity(identityKey, name);
+}
+
+void SshdWatcher::promptAddToList(const QString &status)
+{
+    bool ok = false;
+    const QString raw = QInputDialog::getText(
+        nullptr,
+        status == QStringLiteral("whitelist") ? QStringLiteral("Whitelist identity")
+                                              : QStringLiteral("Blacklist identity"),
+        QStringLiteral("IP address, SHA256: fingerprint, or key comment:"),
+        QLineEdit::Normal, QString(), &ok);
+    if (!ok || raw.trimmed().isEmpty())
+        return;
+    const QString key = canonicalIdentityKey(raw);
+    if (key.isEmpty() || !setListStatus(key, status))
+        return;
+    const QString name = QInputDialog::getText(
+        nullptr, QStringLiteral("Name it (optional)"),
+        QStringLiteral("Display name for %1").arg(key), QLineEdit::Normal, QString(), &ok);
+    if (ok && !name.trimmed().isEmpty())
+        renameIdentity(key, name);
+}
+
+void SshdWatcher::rebuildManageList()
+{
+    if (!m_manageList)
+        return;
+    QString selectedKey;
+    if (QListWidgetItem *current = m_manageList->currentItem())
+        selectedKey = current->data(Qt::UserRole).toString();
+    m_manageList->clear();
+    for (const QVariant &value : m_identities) {
+        const QVariantMap identity = value.toMap();
+        const QString status = identity.value(QStringLiteral("listStatus")).toString();
+        const QString badge = status == QStringLiteral("whitelist") ? QStringLiteral("✓ trusted")
+                              : status == QStringLiteral("blacklist")
+                                  ? QStringLiteral("⛔ blacklisted")
+                                  : QStringLiteral("—");
+        const int count = identity.value(QStringLiteral("count")).toInt();
+        auto *item = new QListWidgetItem(
+            QStringLiteral("%1  ·  %2  ·  %3%4")
+                .arg(identity.value(QStringLiteral("label")).toString(), badge,
+                     identity.value(QStringLiteral("lastRelative")).toString(),
+                     count > 0 ? QStringLiteral(" · %1 sessions").arg(count) : QString()));
+        item->setData(Qt::UserRole, identity.value(QStringLiteral("identityKey")));
+        item->setToolTip(identity.value(QStringLiteral("identityKey")).toString()
+                         + QStringLiteral("\n")
+                         + identity.value(QStringLiteral("detail")).toString());
+        m_manageList->addItem(item);
+        if (item->data(Qt::UserRole).toString() == selectedKey)
+            m_manageList->setCurrentItem(item);
+    }
+    if (m_identities.isEmpty()) {
+        auto *item = new QListWidgetItem(QStringLiteral("No identities seen yet"));
+        item->setFlags(Qt::NoItemFlags);
+        m_manageList->addItem(item);
+    }
+}
+
+void SshdWatcher::showManageIdentities()
+{
+    if (m_manageDialog) {
+        rebuildManageList();
+        m_manageDialog->show();
+        m_manageDialog->raise();
+        m_manageDialog->activateWindow();
+        return;
+    }
+    auto *dialog = new QDialog();
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(QStringLiteral("SSH Monitor — Manage identities"));
+    dialog->resize(560, 420);
+    m_manageDialog = dialog;
+
+    auto *layout = new QVBoxLayout(dialog);
+    auto *hint = new QLabel(
+        QStringLiteral("Whitelisted identities are trusted and log in quietly. "
+                       "Blacklisted identities always alert and turn the tray red "
+                       "while active (flagging only — sshd itself is not blocked)."),
+        dialog);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+
+    m_manageList = new QListWidget(dialog);
+    layout->addWidget(m_manageList);
+
+    const auto selected = [this]() -> QVariantMap {
+        if (!m_manageList || !m_manageList->currentItem())
+            return {};
+        const QString key = m_manageList->currentItem()->data(Qt::UserRole).toString();
+        for (const QVariant &value : m_identities) {
+            const QVariantMap identity = value.toMap();
+            if (identity.value(QStringLiteral("identityKey")).toString() == key)
+                return identity;
+        }
+        return {};
+    };
+
+    auto *buttons = new QHBoxLayout();
+    const auto addButton = [dialog, buttons](const QString &text) {
+        auto *button = new QPushButton(text, dialog);
+        buttons->addWidget(button);
+        return button;
+    };
+    QPushButton *rename = addButton(QStringLiteral("Rename…"));
+    QPushButton *whitelist = addButton(QStringLiteral("Whitelist"));
+    QPushButton *blacklist = addButton(QStringLiteral("Blacklist"));
+    QPushButton *unlist = addButton(QStringLiteral("Remove from lists"));
+    layout->addLayout(buttons);
+
+    auto *buttons2 = new QHBoxLayout();
+    auto *addWhitelist = new QPushButton(QStringLiteral("Add to whitelist…"), dialog);
+    auto *addBlacklist = new QPushButton(QStringLiteral("Add to blacklist…"), dialog);
+    auto *close = new QPushButton(QStringLiteral("Close"), dialog);
+    buttons2->addWidget(addWhitelist);
+    buttons2->addWidget(addBlacklist);
+    buttons2->addStretch();
+    buttons2->addWidget(close);
+    layout->addLayout(buttons2);
+
+    connect(rename, &QPushButton::clicked, this, [this, selected]() {
+        const QVariantMap identity = selected();
+        if (!identity.isEmpty())
+            promptRename(identity.value(QStringLiteral("identityKey")).toString(),
+                         identity.value(QStringLiteral("label")).toString());
+    });
+    connect(m_manageList, &QListWidget::itemDoubleClicked, this,
+            [this, selected](QListWidgetItem *) {
+                const QVariantMap identity = selected();
+                if (!identity.isEmpty())
+                    promptRename(identity.value(QStringLiteral("identityKey")).toString(),
+                                 identity.value(QStringLiteral("label")).toString());
+            });
+    connect(whitelist, &QPushButton::clicked, this, [this, selected]() {
+        const QVariantMap identity = selected();
+        if (!identity.isEmpty())
+            setListStatus(identity.value(QStringLiteral("identityKey")).toString(),
+                          QStringLiteral("whitelist"));
+    });
+    connect(blacklist, &QPushButton::clicked, this, [this, selected]() {
+        const QVariantMap identity = selected();
+        if (!identity.isEmpty())
+            setListStatus(identity.value(QStringLiteral("identityKey")).toString(),
+                          QStringLiteral("blacklist"));
+    });
+    connect(unlist, &QPushButton::clicked, this, [this, selected]() {
+        const QVariantMap identity = selected();
+        if (!identity.isEmpty())
+            setListStatus(identity.value(QStringLiteral("identityKey")).toString(),
+                          QStringLiteral("none"));
+    });
+    connect(addWhitelist, &QPushButton::clicked, this,
+            [this]() { promptAddToList(QStringLiteral("whitelist")); });
+    connect(addBlacklist, &QPushButton::clicked, this,
+            [this]() { promptAddToList(QStringLiteral("blacklist")); });
+    connect(close, &QPushButton::clicked, dialog, &QDialog::close);
+
+    rebuildManageList();
+    dialog->show();
 }
 
 // ------------------------------------------------------------------- parsers
