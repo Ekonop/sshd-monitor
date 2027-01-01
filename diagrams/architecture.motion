@@ -1,0 +1,22 @@
+diagram flow
+name architecture
+title sshd-monitor Architecture
+desc Unprivileged Qt6/KDE system tray monitor watching SSH sessions on Linux with live session status and connection history.
+band Qt6 / KDE · Linux · unprivileged
+accent #0284c7
+speed 1.0
+
+node proc "Linux /proc & logs" col=0 icon=server tag="unprivileged read"
+  item "Active PIDs (/proc)"
+  item "SSH session metadata"
+
+node watcher "sshdwatcher" col=1 icon=shield tag="C++ / Qt6"
+  item "Live session tracking"
+  item "Persistent history log"
+
+node tray "KDE System Tray" col=2 icon=monitor tag="desktop UI"
+  item "Who or which agent"
+  item "Live alerts & history"
+
+link proc watcher "poll sessions" sub="read-only" style=fwd tone=signal
+link watcher tray "update view" sub="Qt signals" style=fwd tone=media

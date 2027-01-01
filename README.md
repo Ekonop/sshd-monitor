@@ -2,6 +2,17 @@
 
 ![Platform](https://img.shields.io/badge/platform-Linux%20(Qt6%20%2F%20KDE)-0284c7?style=flat-square) ![Language](https://img.shields.io/badge/language-C%2B%2B-1f2937?style=flat-square) ![Security](https://img.shields.io/badge/privileges-unprivileged-0f766e?style=flat-square)
 
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
+    <img src="docs/assets/architecture-dark.svg" width="900" alt="Unprivileged Qt6/KDE system tray monitor watching SSH sessions on Linux with live session status and connection history." />
+  </picture>
+  <br />
+  <sub>Generated from <a href="diagrams/architecture.motion"><code>diagrams/architecture.motion</code></a> using <a href="https://github.com/Ekonop/readme-motion">readme-motion</a>.</sub>
+</p>
+
 A system-tray application that shows **who is logged into your Linux machine
 over SSH right now** — including AI agents and other automation — plus a
 recent history of who has been in.
