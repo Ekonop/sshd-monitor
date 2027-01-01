@@ -1,5 +1,7 @@
 # SSH Monitor
 
+![Platform](https://img.shields.io/badge/platform-Linux%20(Qt6%20%2F%20KDE)-0284c7?style=flat-square) ![Language](https://img.shields.io/badge/language-C%2B%2B-1f2937?style=flat-square) ![Security](https://img.shields.io/badge/privileges-unprivileged-0f766e?style=flat-square)
+
 A system-tray application that shows **who is logged into your Linux machine
 over SSH right now** — including AI agents and other automation — plus a
 recent history of who has been in.
